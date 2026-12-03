@@ -47,7 +47,7 @@
               pytestCheckHook
               pkgs.postgresql
             ]
-            ++ pkgs.lib.optional pkgs.stdenv.isLinux pkgs.glibcLocales;
+            ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.glibcLocales;
 
           # The Nix build sandbox ships no system locales at all -- without
           # this, initdb can't create a database with a real libc locale
@@ -55,7 +55,7 @@
           # never versioned by Postgres at all, so they can't exercise the
           # datcollversion-mismatch path this package detects. glibcLocales
           # is Linux-only; darwin uses the host's own libc locales.
-          env = pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+          env = pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             LOCALE_ARCHIVE = "${pkgs.glibcLocales}/lib/locale/locale-archive";
           };
 
