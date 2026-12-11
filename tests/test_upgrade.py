@@ -491,6 +491,58 @@ def test_run_pg_upgrade_raises_with_stderr_on_failure(monkeypatch: pytest.Monkey
         )
 
 
+def test_run_pg_upgrade_failure_includes_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """pg_upgrade prints its pre-flight diagnostics to stdout, not stderr."""
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            args,
+            returncode=1,
+            stdout="Checking for presence of required libraries: fatal",
+            stderr="",
+        )
+
+    monkeypatch.setattr(upgrade.subprocess, "run", fake_run)
+    with pytest.raises(upgrade.PgUpgradeFailedError, match="required libraries: fatal"):
+        upgrade.run_pg_upgrade(
+            old_bindir="/old/bin",
+            new_bindir="/new/bin",
+            old_datadir="/old/data",
+            new_datadir="/new/data",
+            transfer_mode="copy",
+            superuser="postgres",
+        )
+
+
+def test_run_pg_upgrade_failure_includes_log_file_tails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The real cause often lives only in pg_upgrade_output.d/*/ files
+    (loadable_libraries.txt, log/pg_upgrade_server.log, ...)."""
+    log_dir = tmp_path / "pg_upgrade_output.d" / "20261211T214430.000" / "log"
+    log_dir.mkdir(parents=True)
+    (log_dir / "pg_upgrade_server.log").write_text("line\n" * 500 + "FATAL: the real cause\n")
+    (log_dir.parent / "loadable_libraries.txt").write_text("could not load library foo.so\n")
+
+    def fake_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args, returncode=1, stdout="", stderr="")
+
+    monkeypatch.setattr(upgrade.subprocess, "run", fake_run)
+    with pytest.raises(upgrade.PgUpgradeFailedError) as excinfo:
+        upgrade.run_pg_upgrade(
+            old_bindir="/old/bin",
+            new_bindir="/new/bin",
+            old_datadir="/old/data",
+            new_datadir=str(tmp_path),
+            transfer_mode="copy",
+            superuser="postgres",
+        )
+    message = str(excinfo.value)
+    assert "FATAL: the real cause" in message
+    assert "could not load library foo.so" in message
+    assert message.count("line\n") < 100  # tailed, not dumped whole
+
+
 # -- Upgrade-attempt tracking + time-gated old-dataDir retention
 # (docs/decisions/0010, 0011) -- one state file, written in two steps:
 # record_upgrade_attempt_started() before initdb ever touches

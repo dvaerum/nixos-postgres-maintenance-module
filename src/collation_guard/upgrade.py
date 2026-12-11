@@ -23,6 +23,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -339,8 +340,32 @@ def run_pg_upgrade(
     if result.returncode != 0:
         raise PgUpgradeFailedError(
             f"pg_upgrade from {old_datadir} to {new_datadir} failed (exit "
-            f"{result.returncode}): {result.stderr.strip()}"
+            f"{result.returncode}): {_pg_upgrade_failure_detail(result, new_datadir)}"
         )
+
+
+_LOG_TAIL_LINES = 40
+
+
+def _pg_upgrade_failure_detail(result: subprocess.CompletedProcess[str], new_datadir: str) -> str:
+    """pg_upgrade prints its diagnostics to stdout, and keeps the rest
+    in pg_upgrade_output.d/*/ (loadable_libraries.txt, log/*.log, ...)
+    under its cwd -- stderr alone is usually empty."""
+    parts = []
+    if result.stderr.strip():
+        parts.append(f"stderr:\n{result.stderr.strip()}")
+    if result.stdout.strip():
+        parts.append(f"stdout:\n{result.stdout.strip()}")
+    output_dir = Path(new_datadir) / "pg_upgrade_output.d"
+    for path in sorted(p for p in output_dir.rglob("*") if p.is_file()):
+        try:
+            tail = path.read_text(errors="replace").splitlines()[-_LOG_TAIL_LINES:]
+        except OSError as exc:
+            parts.append(f"{path}: unreadable ({exc})")
+            continue
+        if tail:
+            parts.append(f"{path} (last {_LOG_TAIL_LINES} lines):\n" + "\n".join(tail))
+    return "\n".join(parts) or "no output captured"
 
 
 @dataclass(frozen=True, slots=True)
