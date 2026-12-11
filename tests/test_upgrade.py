@@ -18,7 +18,20 @@ from types import SimpleNamespace
 
 import pytest
 
-from collation_guard import upgrade
+from collation_guard import checksums, upgrade
+
+
+@pytest.fixture(autouse=True)
+def _no_real_checksum_alignment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """run_upgrade() tests use fake bindirs; checksum alignment has its
+    own tests (test_checksums.py) and an explicit wiring test below."""
+    monkeypatch.setattr(
+        upgrade.checksums,
+        "plan_alignment",
+        lambda **kw: checksums.ChecksumPlan(
+            initdb_args=list(kw["initdb_args"] or []), enable_on_old=False
+        ),
+    )
 
 
 def test_read_pg_version_returns_the_single_line_major_version(tmp_path: Path) -> None:
@@ -704,71 +717,162 @@ def test_run_upgrade_is_a_noop_when_new_datadir_predates_any_upgrade_attempt(
     assert called == []
 
 
-def test_run_upgrade_raises_when_new_datadir_exists_from_an_incomplete_attempt(
+def _run_upgrade_kwargs(tmp_path: Path, state_file: str) -> dict[str, object]:
+    return dict(
+        old_bindir="/old/bin",
+        new_bindir="/new/bin",
+        old_datadir=str(tmp_path / "old"),
+        new_datadir=str(tmp_path / "new"),
+        old_schema="15",
+        new_schema="16",
+        superuser="postgres",
+        completion_state_file=state_file,
+    )
+
+
+def test_run_upgrade_moves_an_incomplete_attempts_datadir_aside_and_retries(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """THE critical-severity gap this closes: a previous attempt ran
-    initdb_new_cluster() (which writes new_datadir/PG_VERSION) and then
-    run_pg_upgrade() failed -- new_datadir now has a PG_VERSION, but no
-    completed_at was ever recorded. Before this fix, the NEXT run_upgrade()
-    call would see "new_datadir has PG_VERSION" and silently return False,
-    permanently treating a failed migration as a successful one --
-    postgresql.service would then start cleanly against an empty/partial
-    new cluster with zero signal anything was ever wrong. Must now raise
-    loudly instead, every single time, until an operator intervenes."""
+    """docs/decisions/0013: a previous attempt ran initdb and then
+    pg_upgrade failed, leaving new_datadir with a PG_VERSION but no
+    completed_at. That must never be treated as success (0011's gap),
+    but it also must not block the retry until an operator removes it
+    by hand: the leftover is renamed (kept for its pg_upgrade logs) and
+    a fresh attempt runs."""
     old_datadir = tmp_path / "old"
     new_datadir = tmp_path / "new"
     _make_cluster(old_datadir, "15")
     _make_cluster(new_datadir, "16")  # as if initdb_new_cluster() already ran
+    (new_datadir / "marker").write_text("from the failed attempt")
     state_file = str(tmp_path / "attempt.json")
-    upgrade.record_upgrade_attempt_started(state_file, str(old_datadir))
-    # Deliberately NOT completed -- this is the failed-midway state.
+    started = datetime(2026, 12, 11, 21, 44, 28, tzinfo=UTC)
+    upgrade.record_upgrade_attempt_started(state_file, str(old_datadir), now=started)
 
+    called: list[str] = []
+
+    def fake_initdb(*a: object, **k: object) -> None:
+        assert not new_datadir.exists()  # the retry starts from a clean target
+        called.append("initdb")
+
+    monkeypatch.setattr(upgrade, "initdb_new_cluster", fake_initdb)
+    monkeypatch.setattr(upgrade, "run_pg_upgrade", lambda *a, **k: called.append("pg_upgrade"))
+
+    assert upgrade.run_upgrade(**_run_upgrade_kwargs(tmp_path, state_file)) is True  # type: ignore[arg-type]
+
+    assert called == ["initdb", "pg_upgrade"]
+    kept = tmp_path / "new.failed-20261211T214428Z"
+    assert (kept / "marker").read_text() == "from the failed attempt"
+
+
+def test_run_upgrade_moves_aside_a_leftover_dir_even_without_pg_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """initdb itself can fail partway, leaving a non-empty directory
+    with no PG_VERSION -- initdb would refuse to run into it."""
+    _make_cluster(tmp_path / "old", "15")
+    (tmp_path / "new").mkdir()
+    (tmp_path / "new" / "half-written").write_text("x")
+    state_file = str(tmp_path / "attempt.json")
+    upgrade.record_upgrade_attempt_started(
+        state_file, str(tmp_path / "old"), now=datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
+    )
+    monkeypatch.setattr(upgrade, "initdb_new_cluster", lambda *a, **k: None)
+    monkeypatch.setattr(upgrade, "run_pg_upgrade", lambda *a, **k: None)
+
+    assert upgrade.run_upgrade(**_run_upgrade_kwargs(tmp_path, state_file)) is True  # type: ignore[arg-type]
+    assert (tmp_path / "new.failed-20260102T030405Z" / "half-written").exists()
+
+
+def test_run_upgrade_keeps_only_the_most_recent_failed_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Repeated failures must not pile up one directory per boot -- a
+    copy-mode leftover can be as large as the whole cluster."""
+    _make_cluster(tmp_path / "old", "15")
+    _make_cluster(tmp_path / "new", "16")
+    older = tmp_path / "new.failed-20250101T000000Z"
+    older.mkdir()
+    state_file = str(tmp_path / "attempt.json")
+    upgrade.record_upgrade_attempt_started(
+        state_file, str(tmp_path / "old"), now=datetime(2026, 12, 11, 21, 44, 28, tzinfo=UTC)
+    )
+    monkeypatch.setattr(upgrade, "initdb_new_cluster", lambda *a, **k: None)
+    monkeypatch.setattr(upgrade, "run_pg_upgrade", lambda *a, **k: None)
+
+    upgrade.run_upgrade(**_run_upgrade_kwargs(tmp_path, state_file))  # type: ignore[arg-type]
+
+    assert not older.exists()
+    assert (tmp_path / "new.failed-20261211T214428Z").exists()
+
+
+def test_run_upgrade_incomplete_attempt_with_no_leftover_dir_just_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failure before initdb (e.g. a blocked checksum preflight after
+    the attempt was recorded) leaves no directory -- nothing to move."""
+    _make_cluster(tmp_path / "old", "15")
+    state_file = str(tmp_path / "attempt.json")
+    upgrade.record_upgrade_attempt_started(state_file, str(tmp_path / "old"))
     called: list[str] = []
     monkeypatch.setattr(upgrade, "initdb_new_cluster", lambda *a, **k: called.append("initdb"))
     monkeypatch.setattr(upgrade, "run_pg_upgrade", lambda *a, **k: called.append("pg_upgrade"))
 
-    with pytest.raises(upgrade.IncompleteUpgradeError, match=str(new_datadir)):
-        upgrade.run_upgrade(
-            old_bindir="/old/bin",
-            new_bindir="/new/bin",
-            old_datadir=str(old_datadir),
-            new_datadir=str(new_datadir),
-            old_schema="15",
-            new_schema="16",
-            superuser="postgres",
-            completion_state_file=state_file,
-        )
-    # Must raise on EVERY call, not retry automatically -- pg_upgrade
-    # itself requires a truly fresh target, not a half-touched one.
-    assert called == []
+    assert upgrade.run_upgrade(**_run_upgrade_kwargs(tmp_path, state_file)) is True  # type: ignore[arg-type]
+    assert called == ["initdb", "pg_upgrade"]
 
 
-def test_run_upgrade_incomplete_attempt_error_keeps_raising_on_repeated_calls(
-    tmp_path: Path,
+def test_run_upgrade_aligns_checksums_around_initdb_and_pg_upgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Not a one-shot raise-then-clear -- every subsequent invocation
-    must keep raising until an operator manually removes new_datadir,
-    confirming this can never silently resolve itself."""
-    old_datadir = tmp_path / "old"
-    new_datadir = tmp_path / "new"
-    _make_cluster(old_datadir, "15")
-    _make_cluster(new_datadir, "16")
-    state_file = str(tmp_path / "attempt.json")
-    upgrade.record_upgrade_attempt_started(state_file, str(old_datadir))
+    """docs/decisions/0013: preflight BEFORE anything is touched, the
+    planned initdb args reach initdb, and checksums are enabled on the
+    old cluster after initdb but before pg_upgrade."""
+    _make_cluster(tmp_path / "old", "17")
+    order: list[str] = []
 
-    for _ in range(3):
-        with pytest.raises(upgrade.IncompleteUpgradeError):
-            upgrade.run_upgrade(
-                old_bindir="/old/bin",
-                new_bindir="/new/bin",
-                old_datadir=str(old_datadir),
-                new_datadir=str(new_datadir),
-                old_schema="15",
-                new_schema="16",
-                superuser="postgres",
-                completion_state_file=state_file,
-            )
+    def fake_plan(**kwargs: object) -> checksums.ChecksumPlan:
+        order.append("plan")
+        assert kwargs["old_schema"] == "17" and kwargs["new_schema"] == "18"
+        assert kwargs["initdb_args"] == ["--locale=C"]
+        return checksums.ChecksumPlan(initdb_args=["--locale=C", "--x"], enable_on_old=True)
+
+    def fake_initdb(*a: object, **k: object) -> None:
+        order.append("initdb")
+        assert k["initdb_args"] == ["--locale=C", "--x"]
+
+    monkeypatch.setattr(upgrade.checksums, "plan_alignment", fake_plan)
+    monkeypatch.setattr(
+        upgrade.checksums, "enable_checksums", lambda bindir, datadir: order.append("enable")
+    )
+    monkeypatch.setattr(upgrade, "initdb_new_cluster", fake_initdb)
+    monkeypatch.setattr(upgrade, "run_pg_upgrade", lambda *a, **k: order.append("pg_upgrade"))
+
+    kwargs = _run_upgrade_kwargs(tmp_path, str(tmp_path / "attempt.json"))
+    kwargs.update(old_schema="17", new_schema="18", initdb_args=["--locale=C"])
+    assert upgrade.run_upgrade(**kwargs) is True  # type: ignore[arg-type]
+    assert order == ["plan", "initdb", "enable", "pg_upgrade"]
+
+
+def test_run_upgrade_blocked_checksum_plan_touches_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _make_cluster(tmp_path / "old", "11")
+    state_file = tmp_path / "attempt.json"
+
+    def blocked(**kwargs: object) -> checksums.ChecksumPlan:
+        raise checksums.ChecksumsBlockedError("cannot enable checksums before postgres 12")
+
+    monkeypatch.setattr(upgrade.checksums, "plan_alignment", blocked)
+    called: list[str] = []
+    monkeypatch.setattr(upgrade, "initdb_new_cluster", lambda *a, **k: called.append("initdb"))
+
+    kwargs = _run_upgrade_kwargs(tmp_path, str(state_file))
+    kwargs.update(old_schema="11", new_schema="18")
+    with pytest.raises(checksums.ChecksumsBlockedError):
+        upgrade.run_upgrade(**kwargs)  # type: ignore[arg-type]
+    assert called == []
+    assert not (tmp_path / "new").exists()
+    assert not state_file.exists()  # no attempt recorded for a preflight block
 
 
 def test_run_upgrade_raises_when_old_and_new_datadir_are_identical(tmp_path: Path) -> None:
@@ -902,8 +1006,8 @@ def test_run_upgrade_records_attempt_started_before_initdb_runs(
     """If initdb itself crashes the whole process (not just raises a
     caught exception -- e.g. OOM-killed), the started record must
     already be on disk, or a retry could never distinguish this from
-    "nothing was ever attempted" and skip the IncompleteUpgradeError
-    guard entirely."""
+    "nothing was ever attempted" and skip moving the leftover aside
+    (docs/decisions/0013) entirely."""
     old_datadir = tmp_path / "old"
     new_datadir = tmp_path / "new"
     _make_cluster(old_datadir, "15")
@@ -1028,8 +1132,7 @@ def test_cleanup_old_datadir_if_due_is_a_noop_for_an_incomplete_attempt(tmp_path
     """A failed/incomplete upgrade's old_datadir must NEVER be cleaned
     up by the timer, regardless of retention_days or how much calendar
     time has passed -- it's the only copy of the real data left, and
-    IncompleteUpgradeError (see run_upgrade()'s own tests) is what's
-    supposed to force manual intervention, not an unattended rm -rf."""
+    an unattended rm -rf would destroy it."""
     old_datadir = tmp_path / "old"
     old_datadir.mkdir()
     state_file = str(tmp_path / "attempt.json")

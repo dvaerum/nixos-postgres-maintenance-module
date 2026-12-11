@@ -1606,6 +1606,12 @@ is evaluated against the NEW package already, for the normal
 non-upgrade path) – set the same value here explicitly if
 needed\.
 
+Data checksums are aligned automatically (see
+docs/decisions/0013): by default the old cluster gets
+` pg_checksums --enable ` when the new ` initdb ` would enable
+them (PostgreSQL 18+)\. Pass ` --no-data-checksums ` here to keep
+them off instead\.
+
 
 
 *Type:*
@@ -1625,7 +1631,7 @@ list of string
 
 ```nix
 [
-  "--data-checksums"
+  "--no-data-checksums"
 ]
 ```
 

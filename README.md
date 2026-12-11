@@ -262,9 +262,10 @@ also idempotent once genuinely complete: safe to leave `enable = true`
 indefinitely across any number of subsequent `nixos-rebuild switch`es
 once the upgrade has actually succeeded. A failed attempt is never
 silently mistaken for a successful one, either -- if `pg_upgrade`
-itself fails partway, the next boot raises loudly instead of starting
-`postgresql.service` against an empty/partial cluster, until the
-new data directory is manually inspected and removed. A new
+itself fails partway, `postgresql.service` is never started against the
+empty/partial cluster; the leftover directory is renamed to
+`<dataDir>.failed-<time>` (kept for its `pg_upgrade` logs) and the next
+boot retries from a clean target. A new
 `postgresql-collation-guard-upgrade.service` unit runs strictly
 *before* `postgresql.service` starts (the opposite ordering from the
 main guard above, which needs a live connection) -- initializing the
@@ -274,6 +275,15 @@ silently create an empty cluster at the new version's data directory
 path first. If the upgrade unit fails for any reason,
 `postgresql.service` is blocked from starting at all, rather than
 risking it starting against a half-migrated directory.
+
+`pg_upgrade` needs both clusters to agree on data checksums, and
+PostgreSQL 18's `initdb` enables them by default. The upgrade unit
+therefore runs `pg_checksums --enable` on the old cluster first
+(PostgreSQL 12+, cluster must be cleanly shut down; the time grows with
+cluster size) and refuses, before touching anything, when that is not
+possible. To keep checksums off instead, set
+`upgrade.initdbArgs = [ "--no-data-checksums" ]`. See
+`docs/decisions/0013-checksum-alignment-and-retry-after-failed-upgrade.md`.
 
 The old data directory is kept after a successful upgrade, by default
 forever -- `pg_upgrade`'s own documentation recommends keeping it until

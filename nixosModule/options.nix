@@ -398,7 +398,7 @@ in
       initdbArgs = mkOption {
         type = types.listOf types.str;
         default = [ ];
-        example = [ "--data-checksums" ];
+        example = [ "--no-data-checksums" ];
         description = ''
           Extra arguments passed to the new cluster's own `initdb`,
           run before `pg_upgrade` migrates data into it -- mirrors
@@ -409,6 +409,12 @@ in
           is evaluated against the NEW package already, for the normal
           non-upgrade path) -- set the same value here explicitly if
           needed.
+
+          Data checksums are aligned automatically (see
+          docs/decisions/0013): by default the old cluster gets
+          `pg_checksums --enable` when the new `initdb` would enable
+          them (PostgreSQL 18+). Pass `--no-data-checksums` here to keep
+          them off instead.
         '';
       };
 

@@ -99,6 +99,16 @@
           }
         );
 
+        # A cluster without data checksums upgrading to a major whose
+        # initdb enables them by default (docs/decisions/0013).
+        pgUpgradeChecksumsTest = pkgs.testers.nixosTest (
+          import ./tests/nixos/pg-upgrade-checksums.nix {
+            postgresqlOld = pkgs.postgresql_17;
+            postgresqlNew = pkgs.postgresql_18;
+            nixosModule = self;
+          }
+        );
+
         # A FAILED upgrade must block postgresql.service from starting
         # at all -- the one thing pgUpgradeTest's happy path can never
         # prove on its own.
@@ -178,6 +188,7 @@
         #   nix build .#pgUpgradeTest -L
         packages.pgUpgradeTest = pgUpgradeTest;
         packages.pgUpgradeFailureTest = pgUpgradeFailureTest;
+        packages.pgUpgradeChecksumsTest = pgUpgradeChecksumsTest;
         packages.pgUpgradeTransferModesTest = pgUpgradeTransferModesTest;
         packages.pgUpgradeExtensionTest = pgUpgradeExtensionTest;
         packages.pgUpgradeRetentionTimerTest = pgUpgradeRetentionTimerTest;

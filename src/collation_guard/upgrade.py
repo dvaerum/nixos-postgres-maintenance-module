@@ -25,6 +25,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from collation_guard import checksums
+
 logger = logging.getLogger(__name__)
 
 
@@ -72,23 +74,6 @@ class IdenticalDataDirectoriesError(Exception):
     the old cluster's) would otherwise be silently read as "already
     upgraded" by the idempotency gate below, absorbing the
     misconfiguration into a silent no-op with zero diagnostic."""
-
-
-class IncompleteUpgradeError(Exception):
-    """Raised when new_datadir already exists because a PREVIOUS
-    pg_upgrade attempt got as far as initdb_new_cluster() but never
-    recorded a completed attempt -- i.e. run_pg_upgrade() itself failed
-    or the process was killed before it could finish. pg_upgrade cannot
-    resume into an already-touched target directory (confirmed in its
-    own documentation: a failed/interrupted run must be retried against
-    a freshly-initialized cluster, not resumed in place), so this is
-    never silently retried and never silently treated as "already
-    done" -- both would either risk a second pg_upgrade run against an
-    inconsistent target or a false, permanent "success" with the new
-    cluster left empty/partial and postgresql.service starting on top
-    of it with zero signal anything is wrong. Raised on EVERY
-    subsequent invocation until an operator manually inspects and
-    removes new_datadir."""
 
 
 def read_pg_version(datadir: str) -> str | None:
@@ -378,7 +363,7 @@ class UpgradeAttempt:
     started but never finished -- the one signal that tells a
     genuinely-completed upgrade apart from new_datadir merely existing
     because a previous attempt got partway through before failing (see
-    IncompleteUpgradeError)."""
+    _move_failed_attempt_aside())."""
 
     old_datadir: str
     started_at: datetime
@@ -486,6 +471,28 @@ def old_datadir_due_for_cleanup(
     return moment >= completed_at + timedelta(days=retention_days)
 
 
+def _move_failed_attempt_aside(new_datadir: str, attempt: UpgradeAttempt) -> None:
+    """Renames the leftover target of an attempt that never completed
+    (docs/decisions/0013) so the retry starts from a clean target, keeping
+    it for its pg_upgrade logs. Only the most recent failed attempt is
+    kept -- a copy-mode leftover can be as large as the whole cluster."""
+    parent, name = os.path.split(os.path.normpath(new_datadir))
+    prefix = f"{name}.failed-"
+    for entry in os.listdir(parent):
+        if entry.startswith(prefix):
+            shutil.rmtree(os.path.join(parent, entry))
+    stamp = attempt.started_at.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+    kept = os.path.join(parent, f"{prefix}{stamp}")
+    os.rename(new_datadir, kept)
+    logger.warning(
+        "a previous pg_upgrade attempt (started %s) never completed; moved its leftover "
+        "target %s to %s for inspection and retrying",
+        attempt.started_at.isoformat(),
+        new_datadir,
+        kept,
+    )
+
+
 def run_upgrade(
     *,
     old_bindir: str,
@@ -520,12 +527,11 @@ def run_upgrade(
     no repeat effect (docs/decisions/0011). But new_datadir having a
     PG_VERSION with NO completed attempt on record is NOT treated the
     same way:
-    - if an attempt was started but never completed, this raises
-      IncompleteUpgradeError every single time, rather than either
-      silently treating a failed migration as successful (the exact
-      gap this closes -- see IncompleteUpgradeError's own docstring)
-      or silently retrying pg_upgrade against an already-touched
-      target it cannot resume into.
+    - if an attempt was started but never completed, the leftover
+      target is moved aside (_move_failed_attempt_aside(), ADR 0013)
+      and a fresh attempt runs -- never silently treated as a
+      successful migration (the gap ADR 0011 closed), and never
+      retried in place, which pg_upgrade cannot resume into.
     - if there's no recorded attempt at all, new_datadir's PG_VERSION
       came from somewhere entirely unrelated to this feature (e.g.
       upgrade.enable was turned on after the new version was already
@@ -558,8 +564,11 @@ def run_upgrade(
             "configured services.postgresql.dataDir resolved to the same value)."
         )
 
+    attempt = read_upgrade_attempt(completion_state_file)
+    if attempt is not None and attempt.completed_at is None and os.path.lexists(new_datadir):
+        _move_failed_attempt_aside(new_datadir, attempt)
+
     if read_pg_version(new_datadir) is not None:
-        attempt = read_upgrade_attempt(completion_state_file)
         if attempt is None:
             if read_pg_version(old_datadir) is not None and read_pg_version(
                 old_datadir
@@ -584,14 +593,7 @@ def run_upgrade(
                     new_datadir,
                 )
             return False
-        if attempt.completed_at is None:
-            raise IncompleteUpgradeError(
-                f"{new_datadir} already exists from a pg_upgrade attempt that started at "
-                f"{attempt.started_at.isoformat()} but never completed -- pg_upgrade cannot "
-                f"resume into an already-touched target directory. Inspect {new_datadir}, "
-                "remove it once you're sure nothing there is worth keeping, then reboot to "
-                "retry."
-            )
+        assert attempt.completed_at is not None  # incomplete ones were moved aside above
         logger.info(
             "skipping pg_upgrade: already completed (upgrade attempt started %s, completed %s)",
             attempt.started_at.isoformat(),
@@ -617,6 +619,14 @@ def run_upgrade(
         new_datadir_parent=os.path.dirname(new_datadir),
     )
 
+    checksum_plan = checksums.plan_alignment(
+        old_bindir=old_bindir,
+        old_datadir=old_datadir,
+        old_schema=old_schema,
+        new_schema=new_schema,
+        initdb_args=initdb_args,
+    )
+
     logger.info(
         "starting pg_upgrade %s -> %s: %s -> %s, transfer mode %s",
         old_schema,
@@ -627,7 +637,10 @@ def run_upgrade(
     )
     record_upgrade_attempt_started(completion_state_file, old_datadir)
     logger.info("running initdb for the new cluster at %s", new_datadir)
-    initdb_new_cluster(new_bindir, new_datadir, superuser, initdb_args=initdb_args)
+    initdb_new_cluster(new_bindir, new_datadir, superuser, initdb_args=checksum_plan.initdb_args)
+    if checksum_plan.enable_on_old:
+        logger.info("enabling data checksums on the old cluster at %s", old_datadir)
+        checksums.enable_checksums(old_bindir, old_datadir)
     logger.info("running pg_upgrade (this can take a while for a large cluster)")
     started = time.monotonic()
     run_pg_upgrade(
@@ -660,9 +673,8 @@ def cleanup_old_datadir_if_due(
     An incomplete attempt (completed_at is None) is NEVER eligible for
     cleanup, regardless of retention_days or how much calendar time has
     passed: it's the only copy of the real data left after a failed
-    migration, and IncompleteUpgradeError is what's supposed to force
-    manual intervention -- not an unattended rm -rf racing against an
-    operator trying to diagnose the failure.
+    migration -- not an unattended rm -rf racing against an operator
+    trying to diagnose the failure.
 
     Returns True iff the directory was actually removed this call;
     False for every no-op case: nothing recorded yet, not yet

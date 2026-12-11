@@ -808,7 +808,7 @@ def run_upgrade_entrypoint(
     any unrelated reason.
 
     A VersionMismatchError/IdenticalDataDirectoriesError/
-    IncompleteUpgradeError raised by upgrade.run_upgrade() here is a
+    ChecksumsError raised by upgrade.run_upgrade() here is a
     real, actionable misconfiguration or failure and is deliberately
     allowed to propagate as an uncaught exception -- the same "crash
     loud, let the journal and non-zero exit code carry it" behavior as

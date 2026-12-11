@@ -62,7 +62,9 @@ directory; `record_upgrade_attempt_completed()` runs only once
 - New data directory has a `PG_VERSION` **and** a completed attempt on
   record → genuinely done, no-op (the normal case on every boot after
   a successful migration).
-- New data directory has a `PG_VERSION` but the recorded attempt was
+- (Superseded by [0013](0013-checksum-alignment-and-retry-after-failed-upgrade.md):
+  the leftover is now renamed aside and the upgrade retried.) New data
+  directory has a `PG_VERSION` but the recorded attempt was
   never completed → `IncompleteUpgradeError`, raised on **every**
   subsequent invocation — never silently retried (`pg_upgrade` cannot
   resume into an already-touched target; its own documentation is

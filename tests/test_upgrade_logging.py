@@ -7,7 +7,18 @@ from pathlib import Path
 
 import pytest
 
-from collation_guard import upgrade
+from collation_guard import checksums, upgrade
+
+
+@pytest.fixture(autouse=True)
+def _no_real_checksum_alignment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        upgrade.checksums,
+        "plan_alignment",
+        lambda **kw: checksums.ChecksumPlan(
+            initdb_args=list(kw["initdb_args"] or []), enable_on_old=False
+        ),
+    )
 
 
 def _make_cluster(path: Path, schema: str) -> None:
