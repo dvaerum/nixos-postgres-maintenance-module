@@ -54,28 +54,30 @@ state file the always-on collation guard writes on every healthy boot:
 
 ## GC root
 
-After recording, the guard protects the recorded package from garbage
-collection with ONE indirect GC root at a fixed path,
-`/var/lib/postgresql-collation-guard/active-postgres-gcroot`, a symlink to
-the Postgres package itself (not the system). Re-recording re-points the same
-link, so the previous package is released once the new cluster is up and
-roots never accumulate. It needs no privilege: the nix daemon registers
-the root, as it does for `result` links.
+A small root oneshot unit, `postgresql-collation-guard-gcroot.service`,
+keeps the running package from being garbage-collected. It points ONE
+symlink, `/nix/var/nix/gcroots/postgresql-collation-guard/active-postgres`,
+at the Postgres package itself (not the system). The link sits directly in
+the folder the collector scans, so it is the root: no daemon, no
+`gcroots/auto` entry. The package path is known when the system is built,
+so the unit's script just does `ln -sfn <package> <link>` and logs it.
+Re-running re-points the same link, so the previous package is released and
+roots never accumulate.
 
+- **Root, not the guard.** Only root may write under `gcroots`, and the
+  guard runs as the postgres user; a root unit means postgres never needs
+  write access to Nix's tree.
+- **Tied to `postgresql.service` being up, ordered after the guard**, not
+  to the guard succeeding. The record is written as soon as the cluster
+  accepts a connection; a later reindex failure fails the guard but leaves
+  the record current, so requiring guard success would let the link lag the
+  record. `wantedBy` postgresql.target (not required) so a failure here
+  never keeps Postgres down; it logs what is at risk instead.
 - **The record, not the link, is the source of truth** for which binaries
-  to use. The two are written separately and the root step is best-effort,
-  so a failed re-point (daemon unreachable, `allowed-users`, no `nix-store`
-  on PATH) leaves the link on the previous package while the record is
-  already current. Using the link as the bindir would then pick different
-  binaries than the record without any code bug. The link only keeps the
-  recorded package alive.
-- **Best-effort, loudly.** The guard's real job must not fail because the
-  safety net could not be cast, so a failure logs a WARNING naming the
-  package, the link, the `nix-store` error and what is at risk. A previous
-  system generation also keeps the package alive in normal use, which is
-  why this is a safety net.
-- The nspawn tests have no usable nix daemon; the real-daemon behavior
-  (one root across re-points) is tested in `tests/test_active_postgres.py`.
+  to use. The link only keeps them alive; the two are separate writes and
+  could diverge if one fails, so the bindir never comes from the link.
+- A previous system generation also keeps the package alive in normal use,
+  which is why this is a safety net.
 
 ## Alternatives considered
 

@@ -59,14 +59,21 @@
         "journalctl -u postgresql-collation-guard --no-pager | grep -F 'recorded active postgres'"
     )
 
-    # ...and reports the outcome of protecting that package from garbage
-    # collection (one fixed GC root). The nspawn container has no usable nix
-    # daemon, so here the guard must log a visible warning and still finish
-    # (best-effort by design); the real-daemon happy path is covered by
-    # tests/test_active_postgres.py.
+    # ...and a root unit keeps that package from being garbage-collected via
+    # ONE fixed, readably named GC root: a symlink to the package itself.
+    # The guard (user postgres) never writes under /nix/var/nix/gcroots.
+    root = "/nix/var/nix/gcroots/postgresql-collation-guard/active-postgres"
+    # A oneshot is inactive once done, so wait for its effect, not "active".
+    machine.wait_until_succeeds(f"test -L {root}")
+    assert machine.succeed(f"readlink {root}").strip() == record["package"]
     machine.succeed(
-        "journalctl -u postgresql-collation-guard --no-pager"
-        " | grep -E 'protected .* from garbage collection|could not protect .* from garbage collection'"
+        "journalctl -u postgresql-collation-guard-gcroot --no-pager | grep -F 'protected'"
     )
+
+    # Re-running re-points the same link instead of adding another root.
+    machine.succeed(f"ln -sfn /nix/store/not-the-package {root}")
+    machine.succeed("systemctl restart postgresql-collation-guard-gcroot.service")
+    assert machine.succeed(f"readlink {root}").strip() == record["package"]
+    machine.succeed("test $(ls /nix/var/nix/gcroots/postgresql-collation-guard | wc -l) -eq 1")
   '';
 }

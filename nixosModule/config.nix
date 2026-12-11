@@ -37,9 +37,15 @@ let
   # upgrade.oldPackage is null (docs/decisions/0012). Same /var/lib
   # persistence reasoning as the two files above.
   activePostgresStateFile = "/var/lib/postgresql-collation-guard/active-postgres.json";
-  # One fixed symlink to the recorded package: re-pointed on every record,
-  # so exactly one GC root ever exists (docs/decisions/0012).
-  activePostgresGcRoot = "/var/lib/postgresql-collation-guard/active-postgres-gcroot";
+  # One fixed, readably named symlink directly in the folder the garbage
+  # collector scans, re-pointed on every run so exactly one root ever exists
+  # (docs/decisions/0012).
+  activePostgresGcRoot = "/nix/var/nix/gcroots/postgresql-collation-guard/active-postgres";
+  protectPackage = pkgs.writeShellApplication {
+    name = "postgresql-collation-guard-gcroot";
+    runtimeInputs = [ pkgs.coreutils ];
+    text = builtins.readFile ./protect-package.sh;
+  };
   explicitOldPackage = cfg.upgrade.oldPackage != null;
 
   # Only the *positive*-day case needs the separate timer below --
@@ -213,9 +219,6 @@ in
         after = [ "postgresql.service" ];
         before = [ "postgresql-setup.service" ];
 
-        # protect_package() shells out to nix-store (docs/decisions/0012).
-        path = [ config.nix.package ];
-
         environment = {
           PGHOST = "/run/postgresql"; # the postgresql module's own fixed default unix_socket_directories entry
           PGPORT = toString pgCfg.settings.port;
@@ -236,7 +239,6 @@ in
           COLLATION_GUARD_ACTIVE_POSTGRES_PACKAGE = "${pgCfg.finalPackage}";
           COLLATION_GUARD_ACTIVE_POSTGRES_SCHEMA = pgCfg.package.psqlSchema;
           COLLATION_GUARD_ACTIVE_POSTGRES_DATADIR = pgCfg.dataDir;
-          COLLATION_GUARD_ACTIVE_POSTGRES_GCROOT = activePostgresGcRoot;
         }
         # Only set when upgrade.enable is true -- this is the real
         # wiring for the retention_days=0 cleanup
@@ -353,6 +355,30 @@ in
           '';
         }
       ];
+
+      # A root unit, not the guard itself: only root may write under
+      # /nix/var/nix/gcroots, and the guard runs as the postgres user. Tied to
+      # postgresql.service being up (like the record the guard writes as soon as
+      # the cluster accepts a connection), not to the guard succeeding, so a
+      # later reindex failure cannot leave the link behind the record. wantedBy
+      # (not requiredBy) so a failure here never keeps postgresql.target down.
+      systemd.services.postgresql-collation-guard-gcroot = {
+        description = "Keep the running PostgreSQL package from being garbage-collected";
+        requires = [ "postgresql.service" ];
+        after = [
+          "postgresql.service"
+          "postgresql-collation-guard.service"
+        ];
+        wantedBy = [ "postgresql.target" ];
+        environment = {
+          PACKAGE = "${pgCfg.finalPackage}";
+          GCROOT_LINK = activePostgresGcRoot;
+        };
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = lib.getExe protectPackage;
+        };
+      };
 
       systemd.services.postgresql-collation-guard-upgrade = lib.mkIf cfg.upgrade.enable {
         description = "Orchestrate a PostgreSQL major-version upgrade (pg_upgrade) before postgresql.service starts";
