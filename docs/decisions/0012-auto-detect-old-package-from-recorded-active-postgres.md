@@ -52,17 +52,30 @@ state file the always-on collation guard writes on every healthy boot:
    guard logs a warning naming both directories and the fix instead of
    the current bare "nothing to do".
 
-## Phasing
+## GC root
 
-- **Phase 1** (this ADR's first implementation): recording, resolution,
-  logging, the warning in point 7.
-- **Phase 2**: a GC root for the recorded package. Adding a Nix GC root
-  needs root, while the guard units run as the Postgres superuser, so it
-  needs its own privileged step (e.g. a `+`-prefixed `ExecStartPost`).
-  While a previous boot entry still references the old package it
-  cannot be collected, so this is a safety net, not the primary
-  mechanism; until it ships, a missing recorded package fails loudly
-  per point 6.
+After recording, the guard protects the recorded package from garbage
+collection with ONE indirect GC root at a fixed path,
+`/var/lib/postgresql-collation-guard/active-postgres-gcroot`, a symlink to
+the Postgres package itself (not the system). Re-recording re-points the same
+link, so the previous package is released once the new cluster is up and
+roots never accumulate. It needs no privilege: the nix daemon registers
+the root, as it does for `result` links.
+
+- **The record, not the link, is the source of truth** for which binaries
+  to use. The two are written separately and the root step is best-effort,
+  so a failed re-point (daemon unreachable, `allowed-users`, no `nix-store`
+  on PATH) leaves the link on the previous package while the record is
+  already current. Using the link as the bindir would then pick different
+  binaries than the record without any code bug. The link only keeps the
+  recorded package alive.
+- **Best-effort, loudly.** The guard's real job must not fail because the
+  safety net could not be cast, so a failure logs a WARNING naming the
+  package, the link, the `nix-store` error and what is at risk. A previous
+  system generation also keeps the package alive in normal use, which is
+  why this is a safety net.
+- The nspawn tests have no usable nix daemon; the real-daemon behavior
+  (one root across re-points) is tested in `tests/test_active_postgres.py`.
 
 ## Alternatives considered
 

@@ -37,6 +37,9 @@ let
   # upgrade.oldPackage is null (docs/decisions/0012). Same /var/lib
   # persistence reasoning as the two files above.
   activePostgresStateFile = "/var/lib/postgresql-collation-guard/active-postgres.json";
+  # One fixed symlink to the recorded package: re-pointed on every record,
+  # so exactly one GC root ever exists (docs/decisions/0012).
+  activePostgresGcRoot = "/var/lib/postgresql-collation-guard/active-postgres-gcroot";
   explicitOldPackage = cfg.upgrade.oldPackage != null;
 
   # Only the *positive*-day case needs the separate timer below --
@@ -210,6 +213,9 @@ in
         after = [ "postgresql.service" ];
         before = [ "postgresql-setup.service" ];
 
+        # protect_package() shells out to nix-store (docs/decisions/0012).
+        path = [ config.nix.package ];
+
         environment = {
           PGHOST = "/run/postgresql"; # the postgresql module's own fixed default unix_socket_directories entry
           PGPORT = toString pgCfg.settings.port;
@@ -230,6 +236,7 @@ in
           COLLATION_GUARD_ACTIVE_POSTGRES_PACKAGE = "${pgCfg.finalPackage}";
           COLLATION_GUARD_ACTIVE_POSTGRES_SCHEMA = pgCfg.package.psqlSchema;
           COLLATION_GUARD_ACTIVE_POSTGRES_DATADIR = pgCfg.dataDir;
+          COLLATION_GUARD_ACTIVE_POSTGRES_GCROOT = activePostgresGcRoot;
         }
         # Only set when upgrade.enable is true -- this is the real
         # wiring for the retention_days=0 cleanup

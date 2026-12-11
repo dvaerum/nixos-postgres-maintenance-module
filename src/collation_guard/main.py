@@ -612,6 +612,10 @@ def run(
                 schema=active_postgres_target.schema,
                 datadir=active_postgres_target.datadir,
             )
+            if active_postgres_target.gc_root is not None:
+                active_postgres.protect_package(
+                    active_postgres_target.gc_root, active_postgres_target.package
+                )
 
         glibc_reindexed = _process_glibc_stamp(host, port, glibc_locales_path, report, manager)
 
@@ -857,7 +861,11 @@ def _active_postgres_target_from_env() -> active_postgres.ActiveTarget | None:
         return None
     state_file, package, schema, datadir = (_required_env(name) for name in names)
     return active_postgres.ActiveTarget(
-        state_file=state_file, package=package, schema=schema, datadir=datadir
+        state_file=state_file,
+        package=package,
+        schema=schema,
+        datadir=datadir,
+        gc_root=os.environ.get("COLLATION_GUARD_ACTIVE_POSTGRES_GCROOT") or None,
     )
 
 

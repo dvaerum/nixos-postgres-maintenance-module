@@ -5,6 +5,7 @@ upgrade.oldPackage is unset (docs/decisions/0012)."""
 import json
 import logging
 import os
+import subprocess
 import tempfile
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -38,6 +39,7 @@ class ActiveTarget:
     package: str
     schema: str
     datadir: str
+    gc_root: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,3 +143,42 @@ def resolve_old_cluster(
         active.recorded_at.isoformat(),
     )
     return OldCluster(bindir=bindir, datadir=active.datadir, schema=active.schema, source="record")
+
+
+def protect_package(gc_root: str, package: str) -> None:
+    """Keep `package` from being garbage-collected, via ONE indirect GC root
+    at the fixed path `gc_root` (a symlink to the package, not the whole
+    system). Re-running with a new package re-points the same link, so the
+    previous package is released and roots never accumulate. Unprivileged:
+    the nix daemon registers the root.
+
+    Best-effort by design: the record is the primary mechanism, this is a
+    safety net, and the guard's real job (repairing collations) must not
+    fail because the net could not be cast. A failure is logged as a
+    WARNING stating what is at risk, never swallowed silently."""
+    try:
+        result = subprocess.run(
+            ["nix-store", "--add-root", gc_root, "--indirect", "--realise", package],
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        logger.warning(
+            "could not protect %s from garbage collection: nix-store is not on PATH. "
+            "If the old generation is garbage-collected before the next major upgrade, "
+            "set upgrade.oldPackage explicitly.",
+            package,
+        )
+        return
+    if result.returncode != 0:
+        logger.warning(
+            "could not protect %s from garbage collection via %s (nix-store exit %d: %s). "
+            "If the old generation is garbage-collected before the next major upgrade, "
+            "set upgrade.oldPackage explicitly.",
+            package,
+            gc_root,
+            result.returncode,
+            result.stderr.strip(),
+        )
+        return
+    logger.info("protected %s from garbage collection via GC root %s", package, gc_root)

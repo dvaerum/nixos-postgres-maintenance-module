@@ -58,5 +58,15 @@
     machine.succeed(
         "journalctl -u postgresql-collation-guard --no-pager | grep -F 'recorded active postgres'"
     )
+
+    # ...and reports the outcome of protecting that package from garbage
+    # collection (one fixed GC root). The nspawn container has no usable nix
+    # daemon, so here the guard must log a visible warning and still finish
+    # (best-effort by design); the real-daemon happy path is covered by
+    # tests/test_active_postgres.py.
+    machine.succeed(
+        "journalctl -u postgresql-collation-guard --no-pager"
+        " | grep -E 'protected .* from garbage collection|could not protect .* from garbage collection'"
+    )
   '';
 }
