@@ -45,5 +45,18 @@
         """runuser -u postgres -- psql -tAc "SELECT shobj_description(oid, 'pg_database') FROM pg_database WHERE datname = 'postgres';" """
     ).strip()
     assert "collation-guard:glibcLocales=/nix/store/" in stamp, f"unexpected stamp: {stamp!r}"
+
+    # Cycle 2 (docs/decisions/0012): a healthy boot records which Postgres
+    # package is running the cluster -- with no upgrade configured at all --
+    # so the next major hop's pg_upgrade can find its old binaries, and the
+    # journal says so.
+    import json
+
+    record = json.loads(machine.succeed("cat /var/lib/postgresql-collation-guard/active-postgres.json"))
+    assert record["package"].startswith("/nix/store/"), record
+    assert record["datadir"] == "/var/lib/postgresql/" + record["schema"], record
+    machine.succeed(
+        "journalctl -u postgresql-collation-guard --no-pager | grep -F 'recorded active postgres'"
+    )
   '';
 }

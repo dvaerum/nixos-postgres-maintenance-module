@@ -6,6 +6,7 @@ as the real systemd ExecStart does, just without systemd itself.
 from __future__ import annotations
 
 import json
+import logging
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -13,7 +14,7 @@ from pathlib import Path
 import psycopg
 import pytest
 
-from collation_guard import collation, main, partitions, upgrade
+from collation_guard import active_postgres, collation, main, partitions, upgrade
 from collation_guard.hooks import Hook, HooksConfig, PerDatabaseHooks
 from conftest import _host_port
 
@@ -2106,3 +2107,193 @@ def test_main_upgrade_cleanup_flag_malformed_retention_days_raises_a_clear_messa
 
     with pytest.raises(SystemExit, match="COLLATION_GUARD_UPGRADE_OLD_DATADIR_RETENTION_DAYS"):
         main.main()
+
+
+# -- --upgrade with oldPackage unset: old cluster resolved from the record
+# (docs/decisions/0012) --
+
+
+def _set_new_side_upgrade_env(monkeypatch: pytest.MonkeyPatch, state_file: str) -> None:
+    """Everything _set_required_upgrade_env sets EXCEPT the three OLD_*
+    vars, plus the active-postgres state file the module wires in when
+    upgrade.oldPackage is null."""
+    monkeypatch.setenv("COLLATION_GUARD_UPGRADE_NEW_BINDIR", "/new/bin")
+    monkeypatch.setenv("COLLATION_GUARD_UPGRADE_NEW_DATADIR", "/new/data")
+    monkeypatch.setenv("COLLATION_GUARD_UPGRADE_NEW_SCHEMA", "16")
+    monkeypatch.setenv("COLLATION_GUARD_UPGRADE_COMPLETION_STATE_FILE", "/var/lib/x/completed.json")
+    monkeypatch.setenv("COLLATION_GUARD_ACTIVE_POSTGRES_STATE_FILE", state_file)
+    for name in (
+        "COLLATION_GUARD_UPGRADE_OLD_BINDIR",
+        "COLLATION_GUARD_UPGRADE_OLD_DATADIR",
+        "COLLATION_GUARD_UPGRADE_OLD_SCHEMA",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(sys, "argv", ["collation-guard", "--upgrade"])
+
+
+def test_main_upgrade_flag_resolves_the_old_cluster_from_the_record(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    package = tmp_path / "postgresql-15"
+    (package / "bin").mkdir(parents=True)
+    state = str(tmp_path / "active-postgres.json")
+    active_postgres.record_active_postgres(
+        state, package=str(package), schema="15", datadir="/var/lib/postgresql/15"
+    )
+    captured: dict[str, object] = {}
+
+    def fake_run_upgrade(**kwargs: object) -> bool:
+        captured.update(kwargs)
+        return True
+
+    monkeypatch.setattr(main.upgrade, "run_upgrade", fake_run_upgrade)
+    _set_new_side_upgrade_env(monkeypatch, state)
+
+    assert main.main() == 0
+    assert captured["old_bindir"] == f"{package}/bin"
+    assert captured["old_datadir"] == "/var/lib/postgresql/15"
+    assert captured["old_schema"] == "15"
+
+
+def test_main_upgrade_flag_skips_when_the_record_already_matches_the_new_schema(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    state = str(tmp_path / "active-postgres.json")
+    active_postgres.record_active_postgres(
+        state, package=str(tmp_path), schema="16", datadir="/var/lib/postgresql/16"
+    )
+
+    def must_not_run(**kwargs: object) -> bool:
+        raise AssertionError("run_upgrade must not be called")
+
+    monkeypatch.setattr(main.upgrade, "run_upgrade", must_not_run)
+    _set_new_side_upgrade_env(monkeypatch, state)
+
+    with caplog.at_level(logging.INFO):
+        assert main.main() == 0
+    assert "nothing to upgrade" in caplog.text
+
+
+def test_main_upgrade_flag_without_option_or_record_fails_loudly(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_new_side_upgrade_env(monkeypatch, str(tmp_path / "active-postgres.json"))
+
+    with pytest.raises(active_postgres.NoOldPackageError, match=r"upgrade\.oldPackage"):
+        main.main()
+
+
+def test_main_upgrade_flag_with_only_some_old_env_vars_names_the_missing_one(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _set_new_side_upgrade_env(monkeypatch, str(tmp_path / "active-postgres.json"))
+    monkeypatch.setenv("COLLATION_GUARD_UPGRADE_OLD_BINDIR", "/old/bin")
+
+    with pytest.raises(SystemExit, match="COLLATION_GUARD_UPGRADE_OLD_DATADIR"):
+        main.main()
+
+
+# -- recording the active postgres (docs/decisions/0012) --
+
+
+def _active_target(tmp_path: Path) -> active_postgres.ActiveTarget:
+    return active_postgres.ActiveTarget(
+        state_file=str(tmp_path / "active-postgres.json"),
+        package="/nix/store/test-postgresql-16",
+        schema="16",
+        datadir="/var/lib/postgresql/16",
+    )
+
+
+def test_run_records_the_active_postgres_after_a_successful_connection(
+    pg_dsn: str, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    host, port = _host_port(pg_dsn)
+    target = _active_target(tmp_path)
+
+    with caplog.at_level(logging.INFO):
+        report = main.run(
+            host,
+            port,
+            glibc_locales_path="/nix/store/test-glibc-locales",
+            partition_repair_enabled=True,
+            max_repair_attempts=10,
+            active_postgres_target=target,
+        )
+
+    assert report.success
+    recorded = active_postgres.read_active_postgres(target.state_file)
+    assert recorded is not None
+    assert (recorded.package, recorded.schema, recorded.datadir) == (
+        target.package,
+        target.schema,
+        target.datadir,
+    )
+    assert "recorded active postgres 16" in caplog.text
+
+
+def test_run_records_nothing_when_no_active_postgres_target_is_configured(
+    pg_dsn: str, tmp_path: Path
+) -> None:
+    host, port = _host_port(pg_dsn)
+
+    main.run(
+        host,
+        port,
+        glibc_locales_path="/nix/store/test-glibc-locales",
+        partition_repair_enabled=True,
+        max_repair_attempts=10,
+    )
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def _set_run_env(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
+    captured: dict[str, object] = {}
+
+    def fake_run(*args: object, **kwargs: object) -> main.RunReport:
+        captured.update(kwargs)
+        return main.RunReport()
+
+    monkeypatch.setattr(main, "run", fake_run)
+    monkeypatch.setattr(sys, "argv", ["collation-guard"])
+    monkeypatch.setenv("PGHOST", "x")
+    monkeypatch.setenv("PGPORT", "5432")
+    monkeypatch.setenv("GLIBC_LOCALES_PATH", "/nix/store/x")
+    monkeypatch.setenv("COLLATION_GUARD_PARTITION_REPAIR_ENABLE", "true")
+    monkeypatch.setenv("COLLATION_GUARD_MAX_REPAIR_ATTEMPTS", "100")
+    return captured
+
+
+def test_main_builds_the_active_postgres_target_from_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = _set_run_env(monkeypatch)
+    monkeypatch.setenv("COLLATION_GUARD_ACTIVE_POSTGRES_STATE_FILE", "/var/lib/x/active.json")
+    monkeypatch.setenv("COLLATION_GUARD_ACTIVE_POSTGRES_PACKAGE", "/nix/store/p")
+    monkeypatch.setenv("COLLATION_GUARD_ACTIVE_POSTGRES_SCHEMA", "16")
+    monkeypatch.setenv("COLLATION_GUARD_ACTIVE_POSTGRES_DATADIR", "/var/lib/postgresql/16")
+
+    assert main.main() == 0
+    assert captured["active_postgres_target"] == active_postgres.ActiveTarget(
+        state_file="/var/lib/x/active.json",
+        package="/nix/store/p",
+        schema="16",
+        datadir="/var/lib/postgresql/16",
+    )
+
+
+def test_main_passes_no_active_postgres_target_when_env_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = _set_run_env(monkeypatch)
+    for name in (
+        "COLLATION_GUARD_ACTIVE_POSTGRES_STATE_FILE",
+        "COLLATION_GUARD_ACTIVE_POSTGRES_PACKAGE",
+        "COLLATION_GUARD_ACTIVE_POSTGRES_SCHEMA",
+        "COLLATION_GUARD_ACTIVE_POSTGRES_DATADIR",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    assert main.main() == 0
+    assert captured["active_postgres_target"] is None

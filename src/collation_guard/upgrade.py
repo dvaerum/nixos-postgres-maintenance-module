@@ -20,11 +20,11 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 logger = logging.getLogger(__name__)
-
 
 
 class VersionMismatchError(Exception):
@@ -390,6 +390,12 @@ def record_upgrade_attempt_started(
         state_file,
         {"old_datadir": old_datadir, "started_at": moment.isoformat(), "completed_at": None},
     )
+    logger.info(
+        "recorded upgrade attempt as started in %s (old datadir %s, started %s)",
+        state_file,
+        old_datadir,
+        moment.isoformat(),
+    )
 
 
 def record_upgrade_attempt_completed(state_file: str, *, now: datetime | None = None) -> None:
@@ -411,6 +417,12 @@ def record_upgrade_attempt_completed(state_file: str, *, now: datetime | None = 
             "started_at": existing.started_at.isoformat(),
             "completed_at": moment.isoformat(),
         },
+    )
+    logger.info(
+        "recorded upgrade attempt as completed in %s (started %s, completed %s)",
+        state_file,
+        existing.started_at.isoformat(),
+        moment.isoformat(),
     )
 
 
@@ -524,6 +536,28 @@ def run_upgrade(
     if read_pg_version(new_datadir) is not None:
         attempt = read_upgrade_attempt(completion_state_file)
         if attempt is None:
+            if read_pg_version(old_datadir) is not None and read_pg_version(
+                old_datadir
+            ) != read_pg_version(new_datadir):
+                logger.warning(
+                    "skipping pg_upgrade: %s already holds a postgres %s cluster with no upgrade "
+                    "attempt on record, but an older cluster (postgres %s) still exists at %s. "
+                    "If %s is just an empty cluster initdb'd by a version bump, stop postgresql, "
+                    "move %s aside and start again so the upgrade can run; if it holds real "
+                    "data, nothing will be migrated.",
+                    new_datadir,
+                    read_pg_version(new_datadir),
+                    read_pg_version(old_datadir),
+                    old_datadir,
+                    new_datadir,
+                    new_datadir,
+                )
+            else:
+                logger.info(
+                    "skipping pg_upgrade: %s already holds a postgres cluster with no upgrade "
+                    "attempt on record (not created by this feature)",
+                    new_datadir,
+                )
             return False
         if attempt.completed_at is None:
             raise IncompleteUpgradeError(
@@ -533,14 +567,23 @@ def run_upgrade(
                 "remove it once you're sure nothing there is worth keeping, then reboot to "
                 "retry."
             )
+        logger.info(
+            "skipping pg_upgrade: already completed (upgrade attempt started %s, completed %s)",
+            attempt.started_at.isoformat(),
+            attempt.completed_at.isoformat(),
+        )
         return False
 
     if read_pg_version(old_datadir) is None:
+        logger.info(
+            "skipping pg_upgrade: no old cluster at %s (nothing to upgrade from)", old_datadir
+        )
         return False
 
     validate_old_version(old_datadir, old_schema)
 
     if not upgrade_needed(old_schema, new_schema):
+        logger.info("skipping pg_upgrade: old and new cluster are the same major (%s)", new_schema)
         return False
 
     resolved_mode = resolve_transfer_mode(
@@ -549,8 +592,19 @@ def run_upgrade(
         new_datadir_parent=os.path.dirname(new_datadir),
     )
 
+    logger.info(
+        "starting pg_upgrade %s -> %s: %s -> %s, transfer mode %s",
+        old_schema,
+        new_schema,
+        old_datadir,
+        new_datadir,
+        resolved_mode,
+    )
     record_upgrade_attempt_started(completion_state_file, old_datadir)
+    logger.info("running initdb for the new cluster at %s", new_datadir)
     initdb_new_cluster(new_bindir, new_datadir, superuser, initdb_args=initdb_args)
+    logger.info("running pg_upgrade (this can take a while for a large cluster)")
+    started = time.monotonic()
     run_pg_upgrade(
         old_bindir=old_bindir,
         new_bindir=new_bindir,
@@ -560,6 +614,7 @@ def run_upgrade(
         superuser=superuser,
         jobs=jobs,
     )
+    logger.info("pg_upgrade finished in %.1fs", time.monotonic() - started)
     record_upgrade_attempt_completed(completion_state_file)
 
     return True
@@ -644,4 +699,3 @@ def cleanup_old_datadir_now_if_zero_retention(
         )
         return False
     return True
-

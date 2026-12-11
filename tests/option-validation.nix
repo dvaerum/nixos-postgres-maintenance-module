@@ -2,8 +2,8 @@
 # upgrade.* option surface (docs/decisions/0010, 0011) -- confirmed
 # correct by hand during a critical review (nix eval against a real
 # constructed NixOS system), but previously unpinned by any actual
-# test: a future refactor (e.g. giving oldPackage a spurious default,
-# or moving the psqlSchema access somewhere no longer gated by
+# test: a future refactor (e.g. exporting a partial set of old-cluster
+# env vars, or moving the psqlSchema access somewhere no longer gated by
 # `lib.mkIf cfg.upgrade.enable`) could silently regress any of these
 # with nothing catching it.
 #
@@ -57,19 +57,34 @@ let
     services.postgresqlCollationGuard.upgrade.oldPackage = pkgs.postgresql_16;
   });
 
-  # Case 3: oldPackage has no default -- upgrade.enable = true without
-  # it set must throw (NixOS's own "used but not defined" mechanism),
-  # naming the option path. Forces just the one systemd unit
-  # definition that actually reads oldPackage.psqlSchema, not the
-  # whole system closure.
-  missingOldPackageResult = builtins.tryEval (
-    builtins.deepSeq
-      (evalWith {
-        services.postgresqlCollationGuard.enable = true;
-        services.postgresqlCollationGuard.upgrade.enable = true;
-      }).config.systemd.services."postgresql-collation-guard-upgrade".environment
-      true
-  );
+  # Case 3 (docs/decisions/0012): oldPackage defaults to null, so
+  # upgrade.enable = true without it is valid -- the old Postgres is
+  # resolved at run time from the recorded active version. The unit must
+  # then get the record's path but NO old-cluster env vars (a partial set
+  # would be a wiring bug main.py rejects).
+  unsetOldPackageEnv =
+    (evalWith {
+      services.postgresqlCollationGuard.enable = true;
+      services.postgresqlCollationGuard.upgrade.enable = true;
+    }).config.systemd.services."postgresql-collation-guard-upgrade".environment;
+
+  # Case 3b: an explicit oldPackage still wires all three old-cluster
+  # env vars (the override for the first hop / a collected package).
+  explicitOldPackageEnv =
+    (evalWith {
+      services.postgresqlCollationGuard.enable = true;
+      services.postgresqlCollationGuard.upgrade.enable = true;
+      services.postgresqlCollationGuard.upgrade.oldPackage = pkgs.postgresql_16;
+    }).config.systemd.services."postgresql-collation-guard-upgrade".environment;
+
+  # Case 3c: oldDataDir without oldPackage would be silently ignored (the
+  # data directory then comes from the record) -- must be a failed
+  # assertion, not a silent no-op.
+  oldDataDirWithoutPackageFailed = failedAssertions (evalWith {
+    services.postgresqlCollationGuard.enable = true;
+    services.postgresqlCollationGuard.upgrade.enable = true;
+    services.postgresqlCollationGuard.upgrade.oldDataDir = "/srv/pg15";
+  });
 
   # Case 4: an invalid transferMode must throw (NixOS's own enum type
   # check), not silently coerce to something else.
@@ -87,7 +102,14 @@ let
   allPass =
     missingEnableFailed != [ ]
     && okFailed == [ ]
-    && !missingOldPackageResult.success
+    && unsetOldPackageEnv ? COLLATION_GUARD_ACTIVE_POSTGRES_STATE_FILE
+    && !(unsetOldPackageEnv ? COLLATION_GUARD_UPGRADE_OLD_BINDIR)
+    && !(unsetOldPackageEnv ? COLLATION_GUARD_UPGRADE_OLD_DATADIR)
+    && !(unsetOldPackageEnv ? COLLATION_GUARD_UPGRADE_OLD_SCHEMA)
+    && explicitOldPackageEnv ? COLLATION_GUARD_UPGRADE_OLD_BINDIR
+    && explicitOldPackageEnv ? COLLATION_GUARD_UPGRADE_OLD_DATADIR
+    && explicitOldPackageEnv ? COLLATION_GUARD_UPGRADE_OLD_SCHEMA
+    && oldDataDirWithoutPackageFailed != [ ]
     && !badTransferModeResult.success;
 in
 # The assert wraps the whole returned expression -- same reasoning as

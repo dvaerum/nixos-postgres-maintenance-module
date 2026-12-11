@@ -32,6 +32,13 @@ let
   # must survive a reboot for a positive window to mean anything at all.
   upgradeCompletionStateFile = "/var/lib/postgresql-collation-guard/upgrade-completed.json";
 
+  # Which Postgres package is running the cluster -- the record the next
+  # major hop's pg_upgrade resolves its old binaries from when
+  # upgrade.oldPackage is null (docs/decisions/0012). Same /var/lib
+  # persistence reasoning as the two files above.
+  activePostgresStateFile = "/var/lib/postgresql-collation-guard/active-postgres.json";
+  explicitOldPackage = cfg.upgrade.oldPackage != null;
+
   # Only the *positive*-day case needs the separate timer below --
   # retention 0 ("delete immediately") is handled inline by
   # upgrade.run_upgrade() itself, in the same run as the upgrade
@@ -217,6 +224,12 @@ in
           COLLATION_GUARD_LOCKDOWN_MECHANISM = lockdownMechanism;
           COLLATION_GUARD_CONNECTION_LIMIT_STATE_FILE = connectionLimitStateFile;
           COLLATION_GUARD_HOOK_TIMEOUT_SEC = toString cfg.hooks.timeoutSec;
+          # Recorded on every healthy run, whether or not upgrade.enable
+          # is set, so the record exists before the next hop is enabled.
+          COLLATION_GUARD_ACTIVE_POSTGRES_STATE_FILE = activePostgresStateFile;
+          COLLATION_GUARD_ACTIVE_POSTGRES_PACKAGE = "${pgCfg.finalPackage}";
+          COLLATION_GUARD_ACTIVE_POSTGRES_SCHEMA = pgCfg.package.psqlSchema;
+          COLLATION_GUARD_ACTIVE_POSTGRES_DATADIR = pgCfg.dataDir;
         }
         # Only set when upgrade.enable is true -- this is the real
         # wiring for the retention_days=0 cleanup
@@ -317,9 +330,22 @@ in
       # that reads another option's value belongs in this file instead
       # (same reason onFailureService.user's own real default is set here,
       # not in options.nix).
-      services.postgresqlCollationGuard.upgrade.oldDataDir = lib.mkIf cfg.upgrade.enable (
-        lib.mkDefault "/var/lib/postgresql/${cfg.upgrade.oldPackage.psqlSchema}"
-      );
+      services.postgresqlCollationGuard.upgrade.oldDataDir = lib.mkIf (
+        cfg.upgrade.enable && explicitOldPackage
+      ) (lib.mkDefault "/var/lib/postgresql/${cfg.upgrade.oldPackage.psqlSchema}");
+
+      assertions = [
+        {
+          assertion = cfg.upgrade.oldDataDir == null || explicitOldPackage;
+          message = ''
+            services.postgresqlCollationGuard.upgrade.oldDataDir is set but
+            upgrade.oldPackage is null: the old data directory then comes from
+            the recorded active postgres (docs/decisions/0012), so oldDataDir
+            would be silently ignored. Set upgrade.oldPackage too, or drop
+            oldDataDir.
+          '';
+        }
+      ];
 
       systemd.services.postgresql-collation-guard-upgrade = lib.mkIf cfg.upgrade.enable {
         description = "Orchestrate a PostgreSQL major-version upgrade (pg_upgrade) before postgresql.service starts";
@@ -335,21 +361,28 @@ in
         # above already uses.
         before = [ "postgresql.service" ];
 
-        unitConfig.RequiresMountsFor = [
-          cfg.upgrade.oldDataDir
+        # With oldPackage null the old data directory is only known at run
+        # time (from the record); the standard layout keeps it next to the
+        # new one, so the new directory's parent covers mounts and writes
+        # (a nonstandard old location needs an explicit oldPackage +
+        # oldDataDir).
+        unitConfig.RequiresMountsFor = lib.optional explicitOldPackage cfg.upgrade.oldDataDir ++ [
           pgCfg.dataDir
         ];
 
         environment = {
-          COLLATION_GUARD_UPGRADE_OLD_BINDIR = "${cfg.upgrade.oldPackage}/bin";
           COLLATION_GUARD_UPGRADE_NEW_BINDIR = "${pgCfg.finalPackage}/bin";
-          COLLATION_GUARD_UPGRADE_OLD_DATADIR = cfg.upgrade.oldDataDir;
           COLLATION_GUARD_UPGRADE_NEW_DATADIR = pgCfg.dataDir;
-          COLLATION_GUARD_UPGRADE_OLD_SCHEMA = cfg.upgrade.oldPackage.psqlSchema;
           COLLATION_GUARD_UPGRADE_NEW_SCHEMA = pgCfg.package.psqlSchema;
+          COLLATION_GUARD_ACTIVE_POSTGRES_STATE_FILE = activePostgresStateFile;
           COLLATION_GUARD_UPGRADE_SUPERUSER = pgCfg.superUser;
           COLLATION_GUARD_UPGRADE_COMPLETION_STATE_FILE = upgradeCompletionStateFile;
           COLLATION_GUARD_UPGRADE_TRANSFER_MODE = cfg.upgrade.transferMode;
+        }
+        // lib.optionalAttrs explicitOldPackage {
+          COLLATION_GUARD_UPGRADE_OLD_BINDIR = "${cfg.upgrade.oldPackage}/bin";
+          COLLATION_GUARD_UPGRADE_OLD_DATADIR = cfg.upgrade.oldDataDir;
+          COLLATION_GUARD_UPGRADE_OLD_SCHEMA = cfg.upgrade.oldPackage.psqlSchema;
         }
         // lib.optionalAttrs (cfg.upgrade.jobs != null) {
           COLLATION_GUARD_UPGRADE_JOBS = toString cfg.upgrade.jobs;
@@ -384,7 +417,7 @@ in
           ProtectSystem = "strict";
           ProtectHome = true;
           ReadWritePaths = lib.unique [
-            (builtins.dirOf cfg.upgrade.oldDataDir)
+            (builtins.dirOf (if explicitOldPackage then cfg.upgrade.oldDataDir else pgCfg.dataDir))
             (builtins.dirOf pgCfg.dataDir)
             (builtins.dirOf upgradeCompletionStateFile)
           ];

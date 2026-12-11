@@ -144,6 +144,16 @@
           }
         );
 
+        # Old Postgres resolved from the recorded active version instead of
+        # upgrade.oldPackage (docs/decisions/0012).
+        pgUpgradeAutoDetectTest = pkgs.testers.nixosTest (
+          import ./tests/nixos/pg-upgrade-auto-detect.nix {
+            postgresqlOld = pkgs.postgresql_16;
+            postgresqlNew = pkgs.postgresql_17;
+            nixosModule = self;
+          }
+        );
+
         # The upgrade unit re-running on a later postgresql.service start
         # after an earlier no-op run (no RemainAfterExit).
         pgUpgradeRerunTest = pkgs.testers.nixosTest (
@@ -172,6 +182,7 @@
         packages.pgUpgradeExtensionTest = pgUpgradeExtensionTest;
         packages.pgUpgradeRetentionTimerTest = pgUpgradeRetentionTimerTest;
         packages.pgUpgradeRerunTest = pgUpgradeRerunTest;
+        packages.pgUpgradeAutoDetectTest = pgUpgradeAutoDetectTest;
 
         checks = {
           unitTests = collation-guard;

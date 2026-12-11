@@ -19,7 +19,7 @@ from dataclasses import asdict, dataclass, field
 
 import psycopg
 
-from . import collation, lockdown, partitions, upgrade
+from . import active_postgres, collation, lockdown, partitions, upgrade
 from .hooks import Hook, HooksConfig, load_hooks, run_hook
 
 logger = logging.getLogger("collation_guard")
@@ -521,6 +521,7 @@ def run(
     hook_timeout_sec: float = 90,
     upgrade_completion_state_file: str | None = None,
     upgrade_old_datadir_retention_days: int | None = None,
+    active_postgres_target: active_postgres.ActiveTarget | None = None,
 ) -> RunReport:
     report = RunReport()
     hooks = hooks or HooksConfig()
@@ -598,6 +599,18 @@ def run(
         if upgrade_completion_state_file is not None:
             upgrade.cleanup_old_datadir_now_if_zero_retention(
                 upgrade_completion_state_file, upgrade_old_datadir_retention_days
+            )
+
+        # The cluster is proven up, so what is running it is now the one
+        # fact the NEXT major hop's pg_upgrade needs (docs/decisions/0012).
+        # Recorded on every healthy run whether or not upgrade.enable is
+        # set, so the record already exists when someone enables it.
+        if active_postgres_target is not None:
+            active_postgres.record_active_postgres(
+                active_postgres_target.state_file,
+                package=active_postgres_target.package,
+                schema=active_postgres_target.schema,
+                datadir=active_postgres_target.datadir,
             )
 
         glibc_reindexed = _process_glibc_stamp(host, port, glibc_locales_path, report, manager)
@@ -767,11 +780,10 @@ def run_on_failure(
 
 def run_upgrade_entrypoint(
     *,
-    old_bindir: str,
+    explicit_old: active_postgres.OldCluster | None,
+    active_postgres_state_file: str | None,
     new_bindir: str,
-    old_datadir: str,
     new_datadir: str,
-    old_schema: str,
     new_schema: str,
     superuser: str,
     completion_state_file: str,
@@ -802,6 +814,15 @@ def run_upgrade_entrypoint(
     loud, let the journal and non-zero exit code carry it" behavior as
     every other hard failure in this project, not swallowed into a
     quiet return 1."""
+    old = active_postgres.resolve_old_cluster(
+        state_file=active_postgres_state_file or "",
+        new_schema=new_schema,
+        explicit=explicit_old,
+    )
+    if old is None:
+        logger.info("nothing to upgrade: the active postgres is already %s", new_schema)
+        return 0
+    old_bindir, old_datadir, old_schema = old.bindir, old.datadir, old.schema
     upgraded = upgrade.run_upgrade(
         old_bindir=old_bindir,
         new_bindir=new_bindir,
@@ -820,6 +841,24 @@ def run_upgrade_entrypoint(
     else:
         logger.info("upgrade.enable is set but no upgrade was needed -- nothing to do")
     return 0
+
+
+def _active_postgres_target_from_env() -> active_postgres.ActiveTarget | None:
+    """All four COLLATION_GUARD_ACTIVE_POSTGRES_* vars are set together by
+    the NixOS module or not at all; a partial set is a wiring bug and is
+    named precisely rather than silently recording nothing."""
+    names = (
+        "COLLATION_GUARD_ACTIVE_POSTGRES_STATE_FILE",
+        "COLLATION_GUARD_ACTIVE_POSTGRES_PACKAGE",
+        "COLLATION_GUARD_ACTIVE_POSTGRES_SCHEMA",
+        "COLLATION_GUARD_ACTIVE_POSTGRES_DATADIR",
+    )
+    if not any(os.environ.get(name) for name in names):
+        return None
+    state_file, package, schema, datadir = (_required_env(name) for name in names)
+    return active_postgres.ActiveTarget(
+        state_file=state_file, package=package, schema=schema, datadir=datadir
+    )
 
 
 def run_upgrade_cleanup_entrypoint(completion_state_file: str, retention_days: int | None) -> int:
@@ -940,12 +979,31 @@ def main() -> int:
         )
 
     if args.upgrade:
+        old_env_names = (
+            "COLLATION_GUARD_UPGRADE_OLD_BINDIR",
+            "COLLATION_GUARD_UPGRADE_OLD_DATADIR",
+            "COLLATION_GUARD_UPGRADE_OLD_SCHEMA",
+        )
+        # All three set = upgrade.oldPackage given explicitly; none set =
+        # resolve from the recorded active postgres (docs/decisions/0012).
+        # A partial set is a wiring bug, named precisely.
+        explicit: active_postgres.OldCluster | None = None
+        if any(os.environ.get(name) for name in old_env_names):
+            explicit = active_postgres.OldCluster(
+                bindir=_required_env("COLLATION_GUARD_UPGRADE_OLD_BINDIR"),
+                datadir=_required_env("COLLATION_GUARD_UPGRADE_OLD_DATADIR"),
+                schema=_required_env("COLLATION_GUARD_UPGRADE_OLD_SCHEMA"),
+                source="option",
+            )
         return run_upgrade_entrypoint(
-            old_bindir=_required_env("COLLATION_GUARD_UPGRADE_OLD_BINDIR"),
+            explicit_old=explicit,
+            active_postgres_state_file=(
+                None
+                if explicit is not None
+                else _required_env("COLLATION_GUARD_ACTIVE_POSTGRES_STATE_FILE")
+            ),
             new_bindir=_required_env("COLLATION_GUARD_UPGRADE_NEW_BINDIR"),
-            old_datadir=_required_env("COLLATION_GUARD_UPGRADE_OLD_DATADIR"),
             new_datadir=_required_env("COLLATION_GUARD_UPGRADE_NEW_DATADIR"),
-            old_schema=_required_env("COLLATION_GUARD_UPGRADE_OLD_SCHEMA"),
             new_schema=_required_env("COLLATION_GUARD_UPGRADE_NEW_SCHEMA"),
             superuser=os.environ.get("COLLATION_GUARD_UPGRADE_SUPERUSER", "postgres"),
             completion_state_file=_required_env("COLLATION_GUARD_UPGRADE_COMPLETION_STATE_FILE"),
@@ -998,6 +1056,7 @@ def main() -> int:
         upgrade_old_datadir_retention_days=(
             int(upgrade_retention_env) if upgrade_retention_env else None
         ),
+        active_postgres_target=_active_postgres_target_from_env(),
     )
 
     if args.dry_run:

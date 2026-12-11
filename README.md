@@ -227,11 +227,29 @@ closes that gap too:
 
 ```nix
 services.postgresql.package = pkgs.postgresql_17; # the NEW version
-services.postgresqlCollationGuard.upgrade = {
-  enable = true;
-  oldPackage = pkgs.postgresql_16; # whatever is CURRENTLY on disk
-};
+services.postgresqlCollationGuard.upgrade.enable = true;
 ```
+
+`upgrade.oldPackage` is optional. Left unset, the old Postgres is taken
+from a record the collation guard writes on every healthy boot
+(`/var/lib/postgresql-collation-guard/active-postgres.json`: the exact
+package that ran the cluster, plus its data directory), so the next hop
+needs nothing but `upgrade.enable`. Set it explicitly
+(`oldPackage = pkgs.postgresql_16;`) for the first hop after this
+feature is enabled -- nothing has been recorded yet -- or if the
+recorded package is gone from the Nix store; the upgrade unit says so in
+the journal and fails rather than guessing. Either way the old version is
+checked against the real on-disk `PG_VERSION` before anything
+irreversible runs. See
+`docs/decisions/0012-auto-detect-old-package-from-recorded-active-postgres.md`.
+
+Everything the upgrade does or skips is logged
+(`journalctl -u postgresql-collation-guard-upgrade`): where the old
+package came from, why a run was skipped, each step, and the state it
+recorded. A skipped upgrade that looks like a mistake -- a new cluster
+already present with no upgrade attempt on record while an older one
+still exists -- is logged as a warning naming both directories and the
+fix.
 
 `upgrade.enable` must be set explicitly -- unlike the always-on
 collation guard above, this is a one-way data migration, never

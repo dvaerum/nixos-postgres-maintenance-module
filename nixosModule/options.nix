@@ -325,19 +325,26 @@ in
       };
 
       oldPackage = mkOption {
-        type = types.package;
+        type = types.nullOr types.package;
+        default = null;
         example = lib.literalExpression "pkgs.postgresql_15";
         description = ''
           The PostgreSQL package the on-disk cluster at `oldDataDir`
-          is currently running -- required whenever `enable` is `true`
-          (no safe default exists: this is validated directly against
-          the real on-disk `PG_VERSION` before anything irreversible
-          runs, see
-          docs/decisions/0010-pg-upgrade-preflight-before-orchestration.md).
-          If the old cluster has extensions installed (e.g. PostGIS),
-          pass the same `.withPackages`-wrapped package it was
-          originally configured with -- `pg_upgrade` needs their
-          shared libraries available to briefly start the old cluster.
+          is currently running. `null` (default) resolves it at run
+          time from the record the collation guard writes on every
+          healthy boot (`/var/lib/postgresql-collation-guard/active-postgres.json`):
+          the exact store path that ran the old cluster, plus its data
+          directory (docs/decisions/0012). Set it explicitly for the
+          first hop after this feature is enabled (nothing has been
+          recorded yet), or if the recorded package is no longer in the
+          Nix store. Either way it is validated against the real
+          on-disk `PG_VERSION` before anything irreversible runs, see
+          docs/decisions/0010-pg-upgrade-preflight-before-orchestration.md.
+          If the old cluster has extensions installed (e.g. PostGIS)
+          and you set this explicitly, pass the same
+          `.withPackages`-wrapped package it was originally configured
+          with -- `pg_upgrade` needs their shared libraries available
+          to briefly start the old cluster.
         '';
       };
 
@@ -350,7 +357,9 @@ in
           The on-disk data directory for the OLD cluster referenced by
           `oldPackage` above. Defaults to the same convention
           `services.postgresql.dataDir` itself uses -- override only
-          if the old cluster lives somewhere nonstandard.
+          if the old cluster lives somewhere nonstandard. Only valid
+          together with an explicit `oldPackage`; when `oldPackage` is
+          `null` the recorded data directory is used.
         '';
       };
 
