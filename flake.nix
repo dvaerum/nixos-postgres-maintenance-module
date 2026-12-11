@@ -143,6 +143,16 @@
             nixosModule = self;
           }
         );
+
+        # The upgrade unit re-running on a later postgresql.service start
+        # after an earlier no-op run (no RemainAfterExit).
+        pgUpgradeRerunTest = pkgs.testers.nixosTest (
+          import ./tests/nixos/pg-upgrade-rerun.nix {
+            postgresqlOld = pkgs.postgresql_16;
+            postgresqlNew = pkgs.postgresql_17;
+            nixosModule = self;
+          }
+        );
       in
       {
         packages.default = collation-guard;
@@ -161,6 +171,7 @@
         packages.pgUpgradeTransferModesTest = pgUpgradeTransferModesTest;
         packages.pgUpgradeExtensionTest = pgUpgradeExtensionTest;
         packages.pgUpgradeRetentionTimerTest = pgUpgradeRetentionTimerTest;
+        packages.pgUpgradeRerunTest = pgUpgradeRerunTest;
 
         checks = {
           unitTests = collation-guard;

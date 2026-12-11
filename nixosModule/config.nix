@@ -363,7 +363,9 @@ in
 
         serviceConfig = {
           Type = "oneshot";
-          RemainAfterExit = true;
+          # No RemainAfterExit: it must go inactive after each run so every
+          # postgresql.service start re-runs the (idempotent) check -- a
+          # no-op run must not suppress the real upgrade on a later start.
           User = pgCfg.superUser;
           Group = "postgres";
           NoNewPrivileges = true;
